@@ -14,10 +14,17 @@ skipped = 0
 
 try:
     while True:
-        response = requests.get(
-            url="https://transport.orgp.spb.ru/Portal/transport/internalapi/gtfs/realtime/vehicle",
-            verify=CA,
-        )
+        try:
+            response = requests.get(
+                url="https://transport.orgp.spb.ru/Portal/transport/internalapi/gtfs/realtime/vehicle",
+                verify=CA,
+                timeout=15,
+            )
+        except requests.RequestException as e:
+            print(f"портал недоступен ({e}); повтор через {POLL_INTERVAL_SEC} с")
+            time.sleep(POLL_INTERVAL_SEC)
+            continue
+
         feed = gtfs_realtime_pb2.FeedMessage.FromString(response.content)
 
         for entity in feed.entity:
