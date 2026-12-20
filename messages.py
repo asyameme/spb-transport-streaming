@@ -1,3 +1,5 @@
+import time
+
 from pydantic import BaseModel
 
 
@@ -11,6 +13,7 @@ class VehicleMessage(BaseModel):
     speed: float | None = None
     bearing: float | None = None
     ts: int
+    ingested_at: int | None = None
 
     def is_valid(self) -> bool:
         return bool(self.vehicle_id and self.route_id and self.lat and self.lon)
@@ -41,4 +44,5 @@ class VehicleMessage(BaseModel):
             speed=speed,
             bearing=bearing,
             ts=vehicle.timestamp,
+            ingested_at=int(time.time()),
         )
