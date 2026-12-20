@@ -2,3 +2,9 @@ requests
 gtfs-realtime-bindings
 confluent-kafka
 pydantic
+psycopg2-binary
+python-dotenv
+streamlit
+uvicorn
+folium
+streamlit-folium
