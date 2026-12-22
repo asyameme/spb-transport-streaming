@@ -47,7 +47,7 @@ services:
       - ./initdb:/docker-entrypoint-initdb.d:ro
 
   poller:
-    container_name: poller
+    # без container_name — чтобы работал docker compose up --scale poller=N
     build: .
     environment:
       KAFKA_BOOTSTRAP: kafka:9094
@@ -56,7 +56,7 @@ services:
     restart: unless-stopped
 
   consumer:
-    container_name: consumer
+    # без container_name — чтобы работал docker compose up --scale consumer=N
     build: .
     command: python -u consumer.py
     environment:
@@ -67,6 +67,20 @@ services:
       - kafka
       - postgres
     restart: unless-stopped
+
+  monitor:
+    container_name: monitor
+    build: .
+    command: python -u monitor.py
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9094
+      POSTGRES_HOST: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      - kafka
+      - postgres
+    restart: unless-stopped
+    cpus: '0.3'
 
   # разовая загрузка справочника маршрутов и геометрий трасс (routes, route_shapes)
   static-loader:

@@ -2,6 +2,7 @@ import re
 import time
 
 import folium
+import pandas as pd
 import psycopg2
 import streamlit as st
 from streamlit_folium import st_folium
@@ -275,17 +276,9 @@ st.html("""
 """)
 st.title("🚌 Наземный транспорт СПб — live")
 
-options = fetch_route_options()
-choice = st.selectbox("Маршрут", ["все"] + [label for _, label in options])
-selected = None if choice == "все" else next(rid for rid, label in options if label == choice)
-metrics_panel(selected)
-map_panel(selected)
-
-col_alerts, col_routes = st.columns(2)
-
 
 @st.fragment(run_every="10s")
-def alerts_panel():
+def alerts_panel(col):
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -303,12 +296,12 @@ def alerts_panel():
             rows = [(t, kind, names.get(rid, rid), vid, det) for t, kind, rid, vid, det in cur.fetchall()]
     finally:
         conn.close()
-    st.subheader("⚡ Алерты (последние 30 мин)")
+    col.subheader("⚡ Алерты (последние 30 мин)")
     if not rows:
-        st.caption("За последние 30 минут событий нет.")
+        col.caption("За последние 30 минут событий нет.")
         return
 
-    st.dataframe(
+    col.dataframe(
         rows,
         use_container_width=True,
         column_config={
@@ -320,7 +313,7 @@ def alerts_panel():
 
 
 @st.fragment(run_every="10s")
-def routes_panel():
+def routes_panel(col):
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -340,8 +333,8 @@ def routes_panel():
             rows.sort(key=lambda row: natural_key(row[0]))
     finally:
         conn.close()
-    col_routes.subheader("📋 Маршруты (последняя минута)")
-    col_routes.dataframe(
+    col.subheader("📋 Маршруты (последняя минута)")
+    col.dataframe(
         rows,
         use_container_width=True,
         column_config={
@@ -352,12 +345,121 @@ def routes_panel():
     )
 
 
-with col_alerts:
-    alerts_panel()
-routes_panel()
+METRIC_RU = {
+    "lag_latest": "latest (карта)",
+    "lag_processors": "processors (Flink SQL)",
+    "lag_ghosts": "ghosts (потери связи)",
+    "topic_rate": "поток в топик",
+    "e2e_latency": "сквозная задержка",
+    "positions_fresh": "свежих позиций",
+}
 
-st.caption(
-    f"🟢 свежие (<{FRESH_SEC} с) · 🟠 до {STALE_AFTER_SEC // 60} мин · 🔴 устаревшие · "
-    f"точки старше {MAP_WINDOW_SEC // 60} мин не показываются (машины в парке) · "
-    "синяя линия — трасса выбранного маршрута · карта обновляется каждые 10 с, метрики — каждые 5 с"
-)
+
+def fetch_system_latest() -> dict[str, float]:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT ON (name) name, value FROM system_metrics"
+                " ORDER BY name, ts DESC"
+            )
+            return {name: value for name, value in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def fetch_system_history(minutes: int) -> pd.DataFrame:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT ts, name, value FROM system_metrics"
+                " WHERE ts > NOW() - (%s * interval '1 minute') ORDER BY ts",
+                (minutes,),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows, columns=["ts", "name", "value"])
+    return df.pivot_table(index="ts", columns="name", values="value").ffill()
+
+
+@st.fragment(run_every="5s")
+def system_panel():
+    latest = fetch_system_latest()
+    df = fetch_system_history(60)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("поток, сообщ/с", f"{latest.get('topic_rate', 0):.0f}")
+    c2.metric("лаг latest", f"{latest.get('lag_latest', 0):.0f}")
+    c3.metric("лаг processors", f"{latest.get('lag_processors', 0):.0f}")
+    c4.metric("сквозная задержка", f"{latest.get('e2e_latency', 0):.0f} с")
+
+    if df.empty:
+        st.caption("Метрики ещё собираются — сервис monitor пишет замеры каждые 5 секунд.")
+    else:
+        if "topic_rate" in df.columns:
+            st.caption("Поток в топик, сообщ/с")
+            st.line_chart(df[["topic_rate"]].rename(columns=METRIC_RU))
+        lag_cols = sorted(c for c in df.columns if c.startswith("lag_"))
+        if lag_cols:
+            st.caption("Lag consumer-групп, сообщений (меньше — лучше)")
+            st.line_chart(df[lag_cols].rename(columns=METRIC_RU))
+        if "e2e_latency" in df.columns:
+            st.caption("Сквозная задержка: событие → Postgres, с")
+            st.line_chart(df[["e2e_latency"]].rename(columns=METRIC_RU))
+
+    with st.expander("🎬 Сценарий демо масштабируемости"):
+        st.markdown(
+            "1. Убедись: лаг `latest` около нуля, поток базовый (один poller).\n"
+            "2. **Нагрузка ×10** — ещё девять поллеров (имя сервиса в конце обязательно,\n"
+            "иначе compose разбудит одноразовые flink-job и static-loader):\n"
+            "\n"
+            "    ```\n"
+            "    docker compose up -d --scale poller=10 poller\n"
+            "    ```\n"
+            "\n"
+            "    На графике: поток вырастет в ~10 раз, лаг `latest` поползёт вверх — один консьюмер не успевает.\n"
+            "3. **Масштабируем обработку** — Kafka ребалансирует 6 партиций на четыре консьюмера:\n"
+            "\n"
+            "    ```\n"
+            "    docker compose up -d --scale consumer=4 consumer\n"
+            "    ```\n"
+            "\n"
+            "    Лаг на графике переламывается вниз — горизонтальное масштабирование доказано.\n"
+            "4. Вернуть как было:\n"
+            "\n"
+            "    ```\n"
+            "    docker compose up -d --scale poller=1 --scale consumer=1 poller consumer\n"
+            "    ```\n"
+        )
+        st.caption(
+            "Джобы Flink масштабируются иначе — parallelism задаётся при подаче "
+            "(перезапуск из savepoint), поэтому демо делается на consumer-группе."
+        )
+
+
+tab_map, tab_sys = st.tabs(["🗺️ Карта", "🖥️ Система"])
+
+with tab_map:
+    options = fetch_route_options()
+    choice = st.selectbox("Маршрут", ["все"] + [label for _, label in options])
+    selected = None if choice == "все" else next(rid for rid, label in options if label == choice)
+    metrics_panel(selected)
+    map_panel(selected)
+
+    col_alerts, col_routes = st.columns(2)
+    with col_alerts:
+        alerts_panel(col_alerts)
+    routes_panel(col_routes)
+
+    st.caption(
+        f"🟢 свежие (<{FRESH_SEC} с) · 🟠 до {STALE_AFTER_SEC // 60} мин · 🔴 устаревшие · "
+        f"точки старше {MAP_WINDOW_SEC // 60} мин не показываются (машины в парке) · "
+        "синяя линия — трасса выбранного маршрута · карта обновляется каждые 10 с, метрики — каждые 5 с"
+    )
+
+with tab_sys:
+    system_panel()
