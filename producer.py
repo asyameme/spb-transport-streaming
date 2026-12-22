@@ -2,11 +2,11 @@ import requests
 from pathlib import Path
 from google.transit import gtfs_realtime_pb2
 import time
-from config import POLL_INTERVAL_SEC
+from config import KAFKA_BOOTSTRAP, POLL_INTERVAL_SEC
 from confluent_kafka import Producer
 from messages import VehicleMessage
 
-producer = Producer({'bootstrap.servers': 'localhost:9092'})
+producer = Producer({'bootstrap.servers': KAFKA_BOOTSTRAP})
 CA = Path(__file__).resolve().parent / "certs" / "ca_bundle.pem"
 
 sent = 0

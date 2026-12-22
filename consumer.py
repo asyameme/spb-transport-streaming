@@ -2,12 +2,13 @@ import time
 
 from confluent_kafka import Consumer
 import psycopg2
+from pydantic import ValidationError
 
-from config import POSTGRES_DB, POSTGRES_HOST, POSTGRES_PASSWORD, POSTGRES_USER
+from config import KAFKA_BOOTSTRAP, POSTGRES_DB, POSTGRES_HOST, POSTGRES_PASSWORD, POSTGRES_USER
 from messages import VehicleMessage
 
 consumer = Consumer({
-    'bootstrap.servers': 'localhost:9092',
+    'bootstrap.servers': KAFKA_BOOTSTRAP,
     'group.id': 'latest',
     'auto.offset.reset': 'latest',
 })
@@ -32,6 +33,7 @@ UPSERT = """
         bearing = EXCLUDED.bearing,
         ts = EXCLUDED.ts,
         updated_at = now()
+    WHERE EXCLUDED.ts >= latest_positions.ts
 """
 
 
@@ -53,6 +55,7 @@ def save(vehicle) -> None:
 consumer.subscribe(['vehicle-positions'])
 
 saved = 0
+skipped = 0
 
 try:
     while True:
@@ -62,12 +65,17 @@ try:
         if msg.error():
             print(msg.error())
             continue
-        vehicle = VehicleMessage.model_validate_json(msg.value())
+        try:
+            vehicle = VehicleMessage.model_validate_json(msg.value())
+        except ValidationError as e:
+            skipped += 1
+            print(f"кривое сообщение пропущено: {e.errors()[0]['msg']}")
+            continue
         save(vehicle)
         saved += 1
         if saved % 100 == 0:
             latency = time.time() - (vehicle.ingested_at or vehicle.ts)
-            print(f"записано {saved}, задержка {latency:.1f} с")
+            print(f"записано {saved}, пропущено {skipped}, задержка {latency:.1f} с")
 except KeyboardInterrupt:
     consumer.close()
     conn.close()
