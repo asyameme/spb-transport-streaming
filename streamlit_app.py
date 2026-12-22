@@ -352,6 +352,9 @@ METRIC_RU = {
     "topic_rate": "поток в топик",
     "e2e_latency": "сквозная задержка",
     "positions_fresh": "свежих позиций",
+    "pulse_latest_positions": "latest_positions",
+    "pulse_route_stats": "route_stats, окон",
+    "pulse_alerts": "alerts",
 }
 
 
@@ -410,6 +413,10 @@ def system_panel():
         if "e2e_latency" in df.columns:
             st.caption("Сквозная задержка: событие → Postgres, с")
             st.line_chart(df[["e2e_latency"]].rename(columns=METRIC_RU))
+        pulse_cols = sorted(c for c in df.columns if c.startswith("pulse_"))
+        if pulse_cols:
+            st.caption("Пульс таблиц, записей/мин (route_stats — окон/мин, среднее за 5 мин)")
+            st.line_chart(df[pulse_cols].rename(columns=METRIC_RU))
 
     with st.expander("🎬 Сценарий демо масштабируемости"):
         st.markdown(
@@ -441,6 +448,84 @@ def system_panel():
         )
 
 
+@st.fragment(run_every="10s")
+def traffic_panel(col):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "WITH latest AS ("
+                "  SELECT DISTINCT ON (route_id) route_id, vehicles, avg_speed, window_start"
+                "  FROM route_stats WHERE window_kind = '1min'"
+                "  ORDER BY route_id, window_start DESC"
+                "), baseline AS ("
+                "  SELECT route_id, avg(avg_speed) AS base_speed"
+                "  FROM route_stats"
+                "  WHERE window_kind = '1min' AND window_start > NOW() - interval '1 hour'"
+                "  GROUP BY route_id"
+                ")"
+                " SELECT l.route_id, l.vehicles, l.avg_speed,"
+                "        l.avg_speed / b.base_speed AS idx"
+                " FROM latest l JOIN baseline b ON b.route_id = l.route_id"
+                " WHERE l.vehicles >= 3 AND b.base_speed > 0"
+                " AND l.window_start > NOW() - interval '6 minutes'"
+                " ORDER BY idx ASC LIMIT 10"
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    names = fetch_route_names()
+    table = [
+        (
+            "🔴" if idx < 0.6 else ("🟠" if idx < 0.8 else "🟢"),
+            names.get(rid, rid),
+            vehicles,
+            round((speed or 0) * 3.6),
+            f"{idx * 100:.0f}%",
+        )
+        for rid, vehicles, speed, idx in rows
+    ]
+    col.subheader("🚦 Индекс пробок — медленнее своей нормы")
+    if not table:
+        col.caption("Маршрутов с тремя и более машинами сейчас нет.")
+        return
+    col.dataframe(
+        table,
+        use_container_width=True,
+        column_config={
+            "0": None, "1": "маршрут", "2": "машин", "3": "км/ч", "4": "от нормы",
+        },
+        hide_index=True,
+        height=280,
+    )
+    col.caption("Сравнение с собственной средней скоростью за час; показаны маршруты с ≥3 машинами.")
+
+
+@st.fragment(run_every="10s")
+def speed_panel(col):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT"
+                " count(*) FILTER (WHERE speed * 3.6 < 1),"
+                " count(*) FILTER (WHERE speed * 3.6 >= 1 AND speed * 3.6 < 10),"
+                " count(*) FILTER (WHERE speed * 3.6 >= 10 AND speed * 3.6 < 20),"
+                " count(*) FILTER (WHERE speed * 3.6 >= 20 AND speed * 3.6 < 30),"
+                " count(*) FILTER (WHERE speed * 3.6 >= 30)"
+                " FROM latest_positions"
+                " WHERE speed IS NOT NULL AND ts >= EXTRACT(EPOCH FROM NOW()) - %s",
+                (STALE_AFTER_SEC,),
+            )
+            counts = cur.fetchone()
+    finally:
+        conn.close()
+    col.subheader("📊 Скорости в городе, км/ч")
+    col.bar_chart(
+        pd.DataFrame({"машин": list(counts)}, index=["0-1 стоит", "1-10", "10-20", "20-30", "30+"])
+    )
+
+
 tab_map, tab_sys = st.tabs(["🗺️ Карта", "🖥️ Система"])
 
 with tab_map:
@@ -448,6 +533,12 @@ with tab_map:
     choice = st.selectbox("Маршрут", ["все"] + [label for _, label in options])
     selected = None if choice == "все" else next(rid for rid, label in options if label == choice)
     metrics_panel(selected)
+
+    col_traffic, col_speed = st.columns([3, 2])
+    with col_traffic:
+        traffic_panel(col_traffic)
+    speed_panel(col_speed)
+
     map_panel(selected)
 
     col_alerts, col_routes = st.columns(2)

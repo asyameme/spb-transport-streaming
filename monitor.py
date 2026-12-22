@@ -77,6 +77,26 @@ def db_state() -> tuple[float | None, int]:
         conn.close()
 
 
+def db_pulse() -> tuple[int, float, int]:
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT"
+                " (SELECT count(*) FROM latest_positions"
+                "   WHERE updated_at > NOW() - interval '60 seconds'),"
+                " (SELECT count(*) / 5.0 FROM route_stats"
+                "   WHERE window_kind = '1min'"
+                "   AND window_start > NOW() - interval '5 minutes'),"
+                " (SELECT count(*) FROM alerts"
+                "   WHERE created_at > NOW() - interval '60 seconds')"
+            )
+            positions, windows, alerts = cur.fetchone()
+            return positions, float(windows), alerts
+    finally:
+        conn.close()
+
+
 def save(rows: list[tuple[str, float]]):
     conn = connect()
     try:
@@ -121,6 +141,11 @@ def sample(prev_total: int | None, prev_at: float) -> tuple[int, float, list[tup
     if freshness is not None:
         rows.append(("e2e_latency", freshness))
     rows.append(("positions_fresh", float(fresh)))
+
+    positions_per_min, windows_per_min, alerts_per_min = db_pulse()
+    rows.append(("pulse_latest_positions", float(positions_per_min)))
+    rows.append(("pulse_route_stats", windows_per_min))
+    rows.append(("pulse_alerts", float(alerts_per_min)))
 
     summary = " ".join(f"{name}={value:.1f}" for name, value in rows)
     print(f"{summary}", flush=True)
