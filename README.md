@@ -42,6 +42,12 @@ PyFlink читает тот же топик и записывает в PostgreSQ
 когда свежие замеры больше 7 минут остаются в радиусе 30 м от первой точки.
 Каждый алерт записывается один раз за эпизод.
 
+Сервис monitor каждые 5 секунд замеряет здоровье конвейера — лаг всех трёх
+consumer-групп (committed offsets против watermark'ов партиций), скорость потока
+в топик, сквозную задержку событие→Postgres — и пишет в таблицу
+`system_metrics`. Вкладка **«Система»** в UI рисует это графиками; история
+хранится 2 часа.
+
 ## Данные
 
 - все ТС города в одном запросе: до ~3,5 тыс. машин в дневном пике, ~150–330 сообщений/с;
@@ -58,7 +64,7 @@ PyFlink читает тот же топик и записывает в PostgreSQ
 | Контракт | pydantic — `VehicleMessage` общий для продюсера и консьюмера |
 | Хранилище состояния | PostgreSQL 17, psycopg2 (без ORM) |
 | UI | Streamlit + folium, тайлы Esri Light Gray |
-| Оркестрация | docker-compose, 10 сервисов |
+| Оркестрация | docker-compose, 11 сервисов |
 
 ## Запуск
 
@@ -90,6 +96,28 @@ docker compose up -d --build
    Обновить справочник/трассы вручную: `docker compose up static-loader`.
 5. База: `docker compose exec postgres psql -U postgres -c
    "SELECT count(*), max(updated_at) FROM latest_positions;"`
+
+## Демо масштабируемости
+
+Смотреть на вкладке **«Система»** (http://localhost:8501) — там же график лага.
+Имя сервиса в конце команд обязательно: без него `up` разбудит одноразовые
+`flink-job` и `static-loader`, и джобы задвоятся.
+
+```bash
+# 1) нагрузка ×10: десять поллеров, поток вырастает на графике,
+#    лаг группы latest ползёт вверх — один консьюмер не успевает
+docker compose up -d --scale poller=10 poller
+
+# 2) горизонтальное масштабирование обработки: Kafka ребалансирует
+#    6 партиций на четыре консьюмера, лаг переламывается вниз
+docker compose up -d --scale consumer=4 consumer
+
+# 3) вернуть как было
+docker compose up -d --scale poller=1 --scale consumer=1 poller consumer
+```
+
+Джобы Flink масштабируются иначе — parallelism задаётся при подаче джобы
+(перезапуск из savepoint), поэтому демо делается на consumer-группе `latest`.
 
 ## Сообщение в топике
 
@@ -136,11 +164,14 @@ producer.py        опрос портала → protobuf → VehicleMessage →
 consumer.py        группа latest: Kafka → UPSERT в latest_positions
 messages.py        контракт VehicleMessage (pydantic)
 load_static.py     разовая загрузка справочника маршрутов и геометрий трасс
+monitor.py         лаги групп, скорость потока, сквозная задержка → system_metrics
+jobs/              джобы PyFlink (оконная статистика, алерты)
 config.py          настройки из окружения (.env)
-streamlit_app.py   карта + метрики, подсветка выбранного маршрута
+streamlit_app.py   вкладки «Карта» (карта+метрики+алерты) и «Система» (графики)
 initdb/            SQL-схема, применяется при первом старте тома postgres
 certs/             SSL-бандл российского УЦ портала (verify=)
-Dockerfile         общий образ трёх своих сервисов
+Dockerfile         общий образ своих Python-сервисов
+Dockerfile.flink   образ кластера Flink с коннекторами Kafka и JDBC
 docker-compose.yaml
 ```
 
@@ -171,6 +202,9 @@ docker-compose.yaml
   машины видны через алерты `signal_lost` (Flink), а не через красные точки навсегда.
 - **Метрики считает Postgres** (`count`, `count FILTER`) — раньше каждые 3 с выгружались
   все ~5,5 тыс. строк в Python ради трёх чисел.
+- **Лаг групп мониторит сам сервис, а не kafka-ui вручную** — committed-оффсеты
+  группы сравниваются с watermark'ами партиций каждые 5 с; на вкладке «Система»
+  видно историю, а не только текущее мгновение.
 
 ## Источники
 
