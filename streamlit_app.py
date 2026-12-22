@@ -1,3 +1,4 @@
+import re
 import time
 
 import folium
@@ -11,6 +12,57 @@ st.set_page_config(page_title="Транспорт СПб", layout="wide")
 
 SPB_CENTER = [59.94, 30.33]
 FRESH_SEC = 60
+MAP_WINDOW_SEC = 30 * 60  # точки старше не рисуем: это машины, ушедшие в парк часы назад
+
+TYPE_RU = {"bus": "автобус", "tram": "трамвай", "trolley": "троллейбус"}
+ROUTE_LINE_COLOR = "#1f6feb"
+
+
+LOWER_ABBR = {  # сокращения, которые в тексте пишутся строчными
+    "ул.", "пр.", "пр-т", "пр-кт", "пл.", "г.", "д.", "км", "ш.", "наб.",
+    "б-р", "пос.", "ст.", "пер.", "дер.", "обл.", "вл.", "корп.",
+}
+ORDINALS = re.compile(r"\d+-[ЙЯ]")  # 4-Й Км → 4-й км
+
+
+def pretty_long_name(raw: str | None) -> str:
+    """Чистит конечные из GTFS: «А.С. "КИРОВСКИЙ ЗАВОД" - МОСКОВСКИЙ ВОКЗАЛ»
+    → «А.С. „Кировский завод“ — Московский вокзал»."""
+    if not raw:
+        return ""
+    text = raw.replace(" - ", " — ")
+    letters = [c for c in text if c.isalpha()]
+    if letters and sum(c.isupper() for c in letters) / len(letters) > 0.7:  # КАПС из выгрузки
+        def fix(word: str) -> str:
+            core = word.strip("«»„“\"(),")
+            if core.lower() in LOWER_ABBR:  # УЛ., Пр., КМ — из КАПСа выгрузки
+                return word.replace(core, core.lower())
+            if ORDINALS.fullmatch(core):  # порядковые: только последняя буква строчная
+                return word[:-1] + word[-1].lower()
+            if core == core.upper() and ("." in core or len(core) <= 3):
+                return word  # аббревиатуры и коды: А.С., Ж.-Д., ЖК, 19Б
+            for i, ch in enumerate(word):  # капитализируем первую БУКВУ (не кавычку/скобку)
+                if ch.isalpha():
+                    return word[:i] + ch.upper() + word[i + 1:].lower()
+            return word
+
+        text = " ".join(fix(word) for word in text.split(" "))
+    out, opening = [], True  # парные кавычки вокруг внутренних названий
+    for ch in text:
+        if ch == '"':
+            out.append("„" if opening else "“")
+            opening = not opening
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def route_label(short_name: str | None, long_name: str | None, ttype: str | None) -> str:
+    """«Трамвай №52 «Сосновая Поляна — завод „Северная верфь“»»."""
+    kind = TYPE_RU.get(ttype, ttype or "маршрут").capitalize()
+    head = f"{kind} №{short_name}" if short_name else "маршрут"
+    name = pretty_long_name(long_name)
+    return f"{head} «{name}»" if name else head
 
 
 def get_connection():
@@ -22,25 +74,70 @@ def get_connection():
     )
 
 
-def fetch_routes() -> list[str]:
+def natural_key(text: str):
+    """«№2» < «№10» при сортировке: числа сравниваем как числа."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text or "")]
+
+
+def fetch_route_options() -> list[tuple[str, str]]:
+    """[(route_id, метка)] для маршрутов, у которых сейчас есть машины на линии."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT DISTINCT route_id FROM latest_positions ORDER BY route_id")
+            cur.execute(
+                "SELECT DISTINCT p.route_id, r.short_name, r.long_name, r.transport_type"
+                " FROM latest_positions p LEFT JOIN routes r ON r.route_id = p.route_id"
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    options = []
+    for route_id, short_name, long_name, ttype in rows:
+        label = route_label(short_name, long_name, ttype) if short_name else f"id {route_id}"
+        options.append((route_id, label))
+    return sorted(options, key=lambda x: natural_key(x[1]))
+
+
+@st.cache_data(ttl=3600)
+def fetch_route_names() -> dict[str, str]:
+    """route_id -> полная подпись маршрута (справочник статичен, кэш на час)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT route_id, short_name, long_name, transport_type FROM routes")
+            return {
+                route_id: route_label(short, long_name, ttype)
+                for route_id, short, long_name, ttype in cur.fetchall()
+            }
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=3600)
+def fetch_route_shapes(route_id: str) -> list[list[list[float]]]:
+    """Полилинии трассы маршрута (обычно две: туда и обратно)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT points FROM route_shapes WHERE route_id = %s", (route_id,))
             return [row[0] for row in cur.fetchall()]
     finally:
         conn.close()
 
 
 def fetch_vehicles(route: str | None) -> list[tuple]:
-    sql = "SELECT vehicle_id, label, route_id, lat, lon, speed, bearing, ts FROM latest_positions"
+    sql = (
+        "SELECT vehicle_id, label, route_id, lat, lon, speed, bearing, ts"
+        " FROM latest_positions WHERE ts >= EXTRACT(EPOCH FROM NOW()) - %s"
+    )
+    params: list = [MAP_WINDOW_SEC]
+    if route is not None:
+        sql += " AND route_id = %s"
+        params.append(route)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            if route is None:
-                cur.execute(sql)
-            else:
-                cur.execute(sql + " WHERE route_id = %s", (route,))
+            cur.execute(sql, params)
             return cur.fetchall()
     finally:
         conn.close()
@@ -65,7 +162,7 @@ ESRI_LABELS = (
 )
 
 
-def base_map() -> folium.Map:
+def base_map(fit_bounds=None) -> folium.Map:
     m = folium.Map(
         location=SPB_CENTER,
         zoom_start=11,
@@ -73,6 +170,8 @@ def base_map() -> folium.Map:
         attr=ESRI_ATTR,
         prefer_canvas=True,
     )
+    if fit_bounds:
+        m.fit_bounds(fit_bounds)
     folium.TileLayer(tiles=ESRI_LABELS, attr=ESRI_ATTR, name="labels").add_to(m)
     m.get_root().html.add_child(folium.Element(
         "<style>"
@@ -84,28 +183,57 @@ def base_map() -> folium.Map:
     return m
 
 
-@st.fragment(run_every="3s")
+@st.fragment(run_every="5s")
 def metrics_panel(selected_route: str | None):
-    rows = fetch_vehicles(selected_route)
-    now = time.time()
+    # три счётчика считает Postgres — без выгрузки тысяч строк в Python
+    sql = (
+        "SELECT count(*), count(DISTINCT route_id),"
+        " count(*) FILTER (WHERE ts >= EXTRACT(EPOCH FROM NOW()) - %s)"
+        " FROM latest_positions WHERE ts >= EXTRACT(EPOCH FROM NOW()) - %s"
+    )
+    params: list = [STALE_AFTER_SEC, MAP_WINDOW_SEC]
+    if selected_route is not None:
+        sql += " AND route_id = %s"
+        params.append(selected_route)
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            total, routes, online = cur.fetchone()
+    finally:
+        conn.close()
 
     col1, col2, col3 = st.columns(3)
-    col1.metric("машин на карте", len(rows))
-    col2.metric("маршрутов", len({row[2] for row in rows}))
-    col3.metric("онлайн", sum(1 for row in rows if now - row[7] <= STALE_AFTER_SEC))
+    col1.metric("машин на карте", total)
+    col2.metric("маршрутов", routes)
+    col3.metric("онлайн", online)
 
 
 @st.fragment(run_every="10s")
 def map_panel(selected_route: str | None):
     rows = fetch_vehicles(selected_route)
     now = time.time()
+    names = fetch_route_names()
+
+    shapes = fetch_route_shapes(selected_route) if selected_route else []
 
     fg = folium.FeatureGroup(name="vehicles")
+    # сначала трасса — линии лягут под маркеры машин
+    for points in shapes:
+        fg.add_child(
+            folium.PolyLine(
+                points,
+                color=ROUTE_LINE_COLOR,
+                weight=5,
+                opacity=0.8,
+                tooltip=names.get(selected_route, selected_route),
+            )
+        )
     for vehicle_id, label, route_id, lat, lon, speed, bearing, ts in rows:
         age = now - ts
         popup = (
             f"ТС {vehicle_id} · борт {label}<br>"
-            f"маршрут {route_id}<br>"
+            f"маршрут {names.get(route_id, route_id)}<br>"
             f"скорость {(speed or 0) * 3.6:.0f} км/ч<br>"
             f"возраст данных {age:.0f} с"
         )
@@ -120,9 +248,15 @@ def map_panel(selected_route: str | None):
             )
         )
 
+    bounds = None
+    if shapes:
+        lats = [p[0] for line in shapes for p in line]
+        lons = [p[1] for line in shapes for p in line]
+        bounds = [[min(lats), min(lons)], [max(lats), max(lons)]]
+
     with st.container(key="live_map_panel"):
         st_folium(
-            base_map(),
+            base_map(fit_bounds=bounds),
             feature_group_to_add=fg,
             key="live_map",
             returned_objects=[],
@@ -141,10 +275,89 @@ st.html("""
 """)
 st.title("🚌 Наземный транспорт СПб — live")
 
-routes = fetch_routes()
-choice = st.selectbox("Маршрут", ["все"] + routes)
-selected = None if choice == "все" else choice
+options = fetch_route_options()
+choice = st.selectbox("Маршрут", ["все"] + [label for _, label in options])
+selected = None if choice == "все" else next(rid for rid, label in options if label == choice)
 metrics_panel(selected)
 map_panel(selected)
 
-st.caption(f"🟢 свежие (<{FRESH_SEC} с) · 🟠 до {STALE_AFTER_SEC // 60} мин · 🔴 устаревшие · карта обновляется каждые 10 с, метрики — каждые 3 с")
+col_alerts, col_routes = st.columns(2)
+
+
+@st.fragment(run_every="10s")
+def alerts_panel():
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT to_char(a.created_at AT TIME ZONE 'Europe/Moscow', 'HH24:MI:SS'),"
+                " CASE a.kind WHEN 'signal_lost' THEN 'Потеря связи'"
+                "             WHEN 'stationary' THEN 'Долгая стоянка' END,"
+                " a.route_id, a.vehicle_id, a.details"
+                " FROM alerts a"
+                " WHERE a.kind IN ('signal_lost', 'stationary')"
+                " AND a.created_at > now() - interval '30 minutes'"
+                " ORDER BY a.created_at DESC LIMIT 20"
+            )
+            names = fetch_route_names()
+            rows = [(t, kind, names.get(rid, rid), vid, det) for t, kind, rid, vid, det in cur.fetchall()]
+    finally:
+        conn.close()
+    st.subheader("⚡ Алерты (последние 30 мин)")
+    if not rows:
+        st.caption("За последние 30 минут событий нет.")
+        return
+
+    st.dataframe(
+        rows,
+        use_container_width=True,
+        column_config={
+            "0": "время", "1": "тип", "2": "маршрут", "3": "ТС", "4": "детали",
+        },
+        hide_index=True,
+        height=260,
+    )
+
+
+@st.fragment(run_every="10s")
+def routes_panel():
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT ON (s.route_id)"
+                " s.route_id, s.vehicles,"
+                " round(s.avg_speed * 3.6) AS kmh, s.window_start"
+                " FROM route_stats s"
+                " WHERE s.window_kind = '1min'"
+                " ORDER BY s.route_id, s.window_start DESC"
+            )
+            names = fetch_route_names()
+            rows = [
+                (names.get(rid, rid), vehicles, kmh, window_start)
+                for rid, vehicles, kmh, window_start in cur.fetchall()
+            ]
+            rows.sort(key=lambda row: natural_key(row[0]))
+    finally:
+        conn.close()
+    col_routes.subheader("📋 Маршруты (последняя минута)")
+    col_routes.dataframe(
+        rows,
+        use_container_width=True,
+        column_config={
+            "0": "маршрут", "1": "машин", "2": "км/ч", "3": None,
+        },
+        hide_index=True,
+        height=260,
+    )
+
+
+with col_alerts:
+    alerts_panel()
+routes_panel()
+
+st.caption(
+    f"🟢 свежие (<{FRESH_SEC} с) · 🟠 до {STALE_AFTER_SEC // 60} мин · 🔴 устаревшие · "
+    f"точки старше {MAP_WINDOW_SEC // 60} мин не показываются (машины в парке) · "
+    "синяя линия — трасса выбранного маршрута · карта обновляется каждые 10 с, метрики — каждые 5 с"
+)

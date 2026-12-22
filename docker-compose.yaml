@@ -7,7 +7,9 @@ services:
     image: 'apache/kafka:latest'
     ports:
       - '9092:9092'
+    cpus: '1.0'
     environment:
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms512m
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,DOCKER://kafka:9094,CONTROLLER://kafka:9093
@@ -66,6 +68,18 @@ services:
       - postgres
     restart: unless-stopped
 
+  # разовая загрузка справочника маршрутов и геометрий трасс (routes, route_shapes)
+  static-loader:
+    container_name: static-loader
+    build: .
+    command: python -u load_static.py
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      - postgres
+    restart: "no"
+
   streamlit:
     container_name: streamlit
     build: .
@@ -75,9 +89,66 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
       - "8501:8501"
+    cpus: '1.0'
     depends_on:
       - postgres
     restart: unless-stopped
+
+  jobmanager:
+    container_name: jobmanager
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        rest.port: 8081
+        taskmanager.numberOfTaskSlots: 4
+        jobmanager.memory.process.size: 900m
+    ports:
+      - "8081:8081"
+    cpus: '0.5'
+    restart: unless-stopped
+
+  taskmanager:
+    container_name: taskmanager
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        taskmanager.memory.process.size: 1600m
+    depends_on:
+      - jobmanager
+    cpus: '1.5'
+    restart: unless-stopped
+
+  flink-job:
+    container_name: flink-job
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    entrypoint: >
+      /bin/bash -c "
+        sleep 20 &&
+        /opt/flink/bin/flink run --jobmanager jobmanager:8081 -d -py /jobs/main.py &&
+        /opt/flink/bin/flink run --jobmanager jobmanager:8081 -d -py /jobs/ghosts.py
+      "
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9094
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./jobs:/jobs:ro
+    depends_on:
+      - jobmanager
+      - taskmanager
+      - kafka
+      - postgres
+    restart: "no"
 
 volumes:
   pg_data:
