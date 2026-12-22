@@ -10,7 +10,7 @@ from streamlit_folium import st_folium
 
 from config import POSTGRES_DB, POSTGRES_HOST, POSTGRES_PASSWORD, POSTGRES_USER, STALE_AFTER_SEC
 
-st.set_page_config(page_title="Транспорт СПб", layout="wide")
+st.set_page_config(page_title="Транспорт Петербурга", layout="wide")
 
 SPB_CENTER = [59.94, 30.33]
 FRESH_SEC = 60
@@ -185,6 +185,11 @@ def base_map(fit_bounds=None) -> folium.Map:
     return m
 
 
+def summary(items: list[tuple[str, str]]) -> None:
+    entries = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in items)
+    st.html(f'<dl class="transport-summary">{entries}</dl>')
+
+
 @st.fragment(run_every="5s")
 def metrics_panel(selected_route: str | None):
     # три счётчика считает Postgres — без выгрузки тысяч строк в Python
@@ -205,10 +210,11 @@ def metrics_panel(selected_route: str | None):
     finally:
         conn.close()
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("машин на карте", total)
-    col2.metric("маршрутов", routes)
-    col3.metric("онлайн", online)
+    summary([
+        ("На карте", f"{total:,}".replace(",", " ")),
+        ("Маршруты", str(routes)),
+        ("На связи", f"{online:,}".replace(",", " ")),
+    ])
 
 
 @st.fragment(run_every="10s")
@@ -267,19 +273,8 @@ def map_panel(selected_route: str | None):
         )
 
 
-# Keep the map fully visible while Streamlit waits for the next update.
-st.html("""
-    <style>
-        .st-key-live_map_panel [data-testid="stElementContainer"][data-stale="true"] {
-            opacity: 1 !important;
-        }
-    </style>
-""")
-st.title("🚌 Наземный транспорт СПб — live")
-
-
 @st.fragment(run_every="10s")
-def alerts_panel(col):
+def alerts_panel():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -297,65 +292,66 @@ def alerts_panel(col):
             rows = [(t, kind, names.get(rid, rid), vid, det) for t, kind, rid, vid, det in cur.fetchall()]
     finally:
         conn.close()
-    col.subheader("⚡ Алерты (последние 30 мин)")
+    st.subheader("Алерты за 30 минут", anchor=False)
     if not rows:
-        col.caption("За последние 30 минут событий нет.")
+        st.caption("Событий пока нет.")
         return
 
-    col.dataframe(
-        rows,
-        use_container_width=True,
-        column_config={
-            "0": "время", "1": "тип", "2": "маршрут", "3": "ТС", "4": "детали",
-        },
+    st.dataframe(
+        pd.DataFrame(rows, columns=["Время", "Событие", "Маршрут", "ТС", "Детали"]),
+        width="stretch",
         hide_index=True,
-        height=260,
+        height=242,
     )
 
 
 @st.fragment(run_every="10s")
-def routes_panel(col):
+def routes_panel():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT ON (s.route_id)"
-                " s.route_id, s.vehicles,"
-                " round(s.avg_speed * 3.6) AS kmh, s.window_start"
-                " FROM route_stats s"
-                " WHERE s.window_kind = '1min'"
-                " ORDER BY s.route_id, s.window_start DESC"
+                "WITH last1 AS ("
+                "  SELECT DISTINCT ON (route_id) route_id, vehicles, avg_speed"
+                "  FROM route_stats WHERE window_kind = '1min'"
+                "  ORDER BY route_id, window_start DESC"
+                "), last5 AS ("
+                "  SELECT DISTINCT ON (route_id) route_id, avg_speed"
+                "  FROM route_stats WHERE window_kind = '5min'"
+                "  ORDER BY route_id, window_start DESC"
+                ")"
+                " SELECT l.route_id, l.vehicles,"
+                "        round(l.avg_speed * 3.6), round(f.avg_speed * 3.6)"
+                " FROM last1 l LEFT JOIN last5 f ON f.route_id = l.route_id"
+                " ORDER BY l.route_id"
             )
             names = fetch_route_names()
             rows = [
-                (names.get(rid, rid), vehicles, kmh, window_start)
-                for rid, vehicles, kmh, window_start in cur.fetchall()
+                (names.get(rid, rid), vehicles, kmh1, kmh5)
+                for rid, vehicles, kmh1, kmh5 in cur.fetchall()
             ]
             rows.sort(key=lambda row: natural_key(row[0]))
     finally:
         conn.close()
-    col.subheader("📋 Маршруты (последняя минута)")
-    col.dataframe(
-        rows,
-        use_container_width=True,
-        column_config={
-            "0": "маршрут", "1": "машин", "2": "км/ч", "3": None,
-        },
+    st.subheader("Маршруты", anchor=False)
+    st.caption("Минутный срез и сглаженное среднее за 5 минут по каждому маршруту.")
+    st.dataframe(
+        pd.DataFrame(rows, columns=["Маршрут", "Машин", "км/ч (минута)", "км/ч (5 мин)"]),
+        width="stretch",
         hide_index=True,
         height=260,
     )
 
 
 METRIC_RU = {
-    "lag_latest": "latest (карта)",
-    "lag_processors": "processors (Flink SQL)",
-    "lag_ghosts": "ghosts (потери связи)",
-    "topic_rate": "поток в топик",
-    "e2e_latency": "сквозная задержка",
-    "positions_fresh": "свежих позиций",
-    "pulse_latest_positions": "latest_positions",
-    "pulse_route_stats": "route_stats, окон",
-    "pulse_alerts": "alerts",
+    "lag_latest": "Карта",
+    "lag_processors": "Статистика маршрутов",
+    "lag_ghosts": "Алерты",
+    "topic_rate": "Входящий поток",
+    "e2e_latency": "Возраст данных",
+    "pulse_latest_positions": "Позиции",
+    "pulse_route_stats": "Окна статистики",
+    "pulse_alerts": "Алерты",
 }
 
 
@@ -399,8 +395,16 @@ def timeline_chart(df: pd.DataFrame, height: int = 220):
         .encode(
             x=alt.X("ts:T", title=None),
             y=alt.Y("value:Q", title=None),
-            color=alt.Color("metric:N", legend=alt.Legend(title=None)),
-            tooltip=["ts:T", "metric:N", alt.Tooltip("value:Q", format=".1f")],
+            color=alt.Color(
+                "metric:N",
+                legend=alt.Legend(title=None, orient="bottom") if len(df.columns) > 1 else None,
+                scale=alt.Scale(range=["#326d9c", "#be722f", "#6e658d"]),
+            ),
+            tooltip=[
+                alt.Tooltip("ts:T", title="Время"),
+                alt.Tooltip("metric:N", title="Метрика"),
+                alt.Tooltip("value:Q", title="Значение", format=".1f"),
+            ],
         )
         .interactive()
         .properties(height=height)
@@ -410,70 +414,43 @@ def timeline_chart(df: pd.DataFrame, height: int = 220):
 @st.fragment(run_every="5s")
 def system_metrics_panel():
     latest = fetch_system_latest()
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("поток, сообщ/с", f"{latest.get('topic_rate', 0):.0f}")
-    c2.metric("лаг latest", f"{latest.get('lag_latest', 0):.0f}")
-    c3.metric("лаг processors", f"{latest.get('lag_processors', 0):.0f}")
-    c4.metric("сквозная задержка", f"{latest.get('e2e_latency', 0):.0f} с")
+    summary([
+        ("Поток, сообщ/с", f"{latest['topic_rate']:.0f}" if "topic_rate" in latest else "—"),
+        ("Лаг карты", f"{latest['lag_latest']:.0f}" if "lag_latest" in latest else "—"),
+        ("Лаг статистики", f"{latest['lag_processors']:.0f}" if "lag_processors" in latest else "—"),
+        ("Возраст последней позиции", f"{latest['e2e_latency']:.0f} с" if "e2e_latency" in latest else "—"),
+    ])
 
 
 @st.fragment
 def system_history_panel():
-    st.button("🔄 Обновить графики", key="refresh_charts")
-    st.caption("Колесо мыши — масштаб, перетаскивание — прокрутка по времени; авто-обновление выключено, чтобы зум не сбрасывался.")
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.caption("Последний час · масштаб колесом, прокрутка перетаскиванием")
+        st.button("Обновить графики", key="refresh_charts")
 
     df = fetch_system_history(60)
     if df.empty:
-        st.caption("Метрики ещё собираются — сервис monitor пишет замеры каждые 5 секунд.")
+        st.caption("История метрик пока пуста.")
         return
 
-    if "topic_rate" in df.columns:
-        st.caption("Поток в топик, сообщ/с")
-        st.altair_chart(timeline_chart(df[["topic_rate"]].rename(columns=METRIC_RU)), use_container_width=True)
     lag_cols = sorted(c for c in df.columns if c.startswith("lag_"))
-    if lag_cols:
-        st.caption("Lag consumer-групп, сообщений (меньше — лучше)")
-        st.altair_chart(timeline_chart(df[lag_cols].rename(columns=METRIC_RU)), use_container_width=True)
-    if "e2e_latency" in df.columns:
-        st.caption("Сквозная задержка: событие → Postgres, с")
-        st.altair_chart(timeline_chart(df[["e2e_latency"]].rename(columns=METRIC_RU)), use_container_width=True)
     pulse_cols = sorted(c for c in df.columns if c.startswith("pulse_"))
-    if pulse_cols:
-        st.caption("Пульс таблиц, записей/мин (route_stats — окон/мин, среднее за 5 мин)")
-        st.altair_chart(timeline_chart(df[pulse_cols].rename(columns=METRIC_RU)), use_container_width=True)
-
-    with st.expander("🎬 Сценарий демо масштабируемости"):
-        st.markdown(
-            "1. Убедись: лаг `latest` около нуля, поток базовый (один poller).\n"
-            "2. **Нагрузка ×10** — ещё девять поллеров (имя сервиса в конце обязательно,\n"
-            "иначе compose разбудит одноразовые flink-job и static-loader):\n"
-            "\n"
-            "    ```\n"
-            "    docker compose up -d --scale poller=10 poller\n"
-            "    ```\n"
-            "\n"
-            "    На графике: поток вырастет в ~10 раз, лаг `latest` поползёт вверх — один консьюмер не успевает.\n"
-            "3. **Масштабируем обработку** — Kafka ребалансирует 6 партиций на четыре консьюмера:\n"
-            "\n"
-            "    ```\n"
-            "    docker compose up -d --scale consumer=4 consumer\n"
-            "    ```\n"
-            "\n"
-            "    Лаг на графике переламывается вниз — горизонтальное масштабирование доказано.\n"
-            "4. Вернуть как было:\n"
-            "\n"
-            "    ```\n"
-            "    docker compose up -d --scale poller=1 --scale consumer=1 poller consumer\n"
-            "    ```\n"
-        )
-        st.caption(
-            "Джобы Flink масштабируются иначе — parallelism задаётся при подаче "
-            "(перезапуск из savepoint), поэтому демо делается на consumer-группе."
-        )
+    charts = [
+        ("Входящий поток, сообщ/с", ["topic_rate"]),
+        ("Лаг групп Kafka, сообщений", lag_cols),
+        ("Возраст последней позиции, с", ["e2e_latency"]),
+        ("Запись в базу, событий/мин", pulse_cols),
+    ]
+    available = [(label, cols) for label, cols in charts if cols and all(c in df for c in cols)]
+    for i in range(0, len(available), 2):
+        for col, (label, cols) in zip(st.columns(2, gap="medium"), available[i:i + 2]):
+            with col:
+                st.markdown(f"**{label}**")
+                st.altair_chart(timeline_chart(df[cols].rename(columns=METRIC_RU)), width="stretch")
 
 
 @st.fragment(run_every="10s")
-def traffic_panel(col):
+def traffic_panel():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -501,7 +478,6 @@ def traffic_panel(col):
     names = fetch_route_names()
     table = [
         (
-            "🔴" if idx < 0.6 else ("🟠" if idx < 0.8 else "🟢"),
             names.get(rid, rid),
             vehicles,
             round((speed or 0) * 3.6),
@@ -509,24 +485,21 @@ def traffic_panel(col):
         )
         for rid, vehicles, speed, idx in rows
     ]
-    col.subheader("🚦 Индекс пробок — медленнее своей нормы")
+    st.subheader("Скорость относительно средней", anchor=False)
     if not table:
-        col.caption("Маршрутов с тремя и более машинами сейчас нет.")
+        st.caption("Пока нет маршрутов с тремя машинами и более.")
         return
-    col.dataframe(
-        table,
-        use_container_width=True,
-        column_config={
-            "0": None, "1": "маршрут", "2": "машин", "3": "км/ч", "4": "от нормы",
-        },
+    st.caption("Сравнение со средним за час. От трёх машин на маршруте.")
+    st.dataframe(
+        pd.DataFrame(table, columns=["Маршрут", "Машин", "км/ч", "От средней"]),
+        width="stretch",
         hide_index=True,
-        height=280,
+        height=242,
     )
-    col.caption("Сравнение с собственной средней скоростью за час; показаны маршруты с ≥3 машинами.")
 
 
 @st.fragment(run_every="10s")
-def speed_panel(col):
+def speed_panel():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -544,38 +517,130 @@ def speed_panel(col):
             counts = cur.fetchone()
     finally:
         conn.close()
-    col.subheader("📊 Скорости в городе, км/ч")
-    col.bar_chart(
-        pd.DataFrame({"машин": list(counts)}, index=["0-1 стоит", "1-10", "10-20", "20-30", "30+"])
+    st.subheader("Скорость в городе", anchor=False)
+    st.caption("Машины со свежей позицией и известной скоростью.")
+    bands = ["0–1", "1–10", "10–20", "20–30", "30+"]
+    chart = (
+        alt.Chart(pd.DataFrame({"Диапазон": bands, "Машин": counts}))
+        .mark_bar(color="#326d9c")
+        .encode(
+            x=alt.X("Диапазон:N", title="км/ч", sort=bands, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("Машин:Q", title=None),
+            tooltip=[alt.Tooltip("Диапазон:N", title="км/ч"), alt.Tooltip("Машин:Q")],
+        )
+        .properties(height=204)
     )
+    st.altair_chart(chart, width="stretch")
 
 
-tab_map, tab_sys = st.tabs(["🗺️ Карта", "🖥️ Система"])
+st.html("""
+    <style>
+        [data-testid="stAppDeployButton"] { display: none; }
+        .stMainBlockContainer { padding-top: 3.75rem; padding-bottom: 2rem; }
+        .stMainBlockContainer h1 {
+            font-size: clamp(1.75rem, 3.5vw, 2.45rem);
+            letter-spacing: -0.035em;
+            padding-block: 0 0.25rem;
+        }
+        .stMainBlockContainer h3 {
+            font-size: 1.15rem;
+            letter-spacing: -0.015em;
+            padding-block: 0.25rem 0;
+        }
+        .stTabs [role="tablist"] { gap: 1.25rem; }
+        .stTabs [role="tab"][aria-selected="true"] { color: inherit; font-weight: 600; }
+        .stTabs [aria-selected="true"] .react-aria-SelectionIndicator { background-color: #326d9c; }
+
+        .transport-summary {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.65rem clamp(1rem, 3vw, 2.75rem);
+            margin: 0;
+            padding: 0.125rem 0;
+        }
+        .transport-summary dt, .map-legend { font-size: 0.8125rem; }
+        .transport-summary dt, .map-legend-label { opacity: 0.7; }
+        .transport-summary dd {
+            font-size: 1.4rem;
+            font-weight: 600;
+            line-height: 1.25;
+            font-variant-numeric: tabular-nums;
+            margin: 0;
+        }
+        .map-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.25rem 1rem;
+            align-items: center;
+        }
+        .map-legend-item { display: inline-flex; gap: 0.4rem; align-items: center; }
+        .map-legend-item::before {
+            content: "";
+            width: 0.55rem;
+            height: 0.55rem;
+            border-radius: 50%;
+            background: var(--swatch);
+        }
+        .map-legend-route::before { width: 0.85rem; height: 0.2rem; border-radius: 0; }
+
+        @media (max-width: 640px) {
+            .st-key-map_controls [data-testid="stHorizontalBlock"] { gap: 0.625rem; }
+            .st-key-map_controls [data-testid="stColumn"] { flex: 1 1 100%; }
+        }
+
+        /* Keep the map and its counters visible while Streamlit waits for an update. */
+        .st-key-live_map_panel [data-testid="stElementContainer"][data-stale="true"],
+        [data-testid="stElementContainer"][data-stale="true"]:has(.transport-summary) {
+            opacity: 1 !important;
+        }
+    </style>
+""")
+st.title("Транспорт Петербурга", anchor=False)
+tab_map, tab_analysis, tab_system = st.tabs(["Карта", "Аналитика", "Система"])
 
 with tab_map:
-    options = fetch_route_options()
-    choice = st.selectbox("Маршрут", ["все"] + [label for _, label in options])
-    selected = None if choice == "все" else next(rid for rid, label in options if label == choice)
-    metrics_panel(selected)
-
-    col_traffic, col_speed = st.columns([3, 2])
-    with col_traffic:
-        traffic_panel(col_traffic)
-    speed_panel(col_speed)
+    with st.container(key="map_controls"):
+        filter_col, summary_col = st.columns([5, 4], vertical_alignment="bottom")
+        with filter_col:
+            labels = dict(fetch_route_options())
+            selected = st.selectbox(
+                "Маршрут",
+                [None, *labels],
+                format_func=lambda route_id: "Все маршруты" if route_id is None else labels[route_id],
+            )
+        with summary_col:
+            metrics_panel(selected)
 
     map_panel(selected)
 
-    col_alerts, col_routes = st.columns(2)
-    with col_alerts:
-        alerts_panel(col_alerts)
-    routes_panel(col_routes)
+    fresh_min = FRESH_SEC // 60
+    stale_min = STALE_AFTER_SEC // 60
+    visible_min = MAP_WINDOW_SEC // 60
+    route_legend = ""
+    if selected:
+        route_legend = (
+            f'<span class="map-legend-item map-legend-route" style="--swatch:{ROUTE_LINE_COLOR}">'
+            'Трасса маршрута</span>'
+        )
+    st.html(f"""
+        <div class="map-legend">
+            <span class="map-legend-label">Возраст координат</span>
+            <span class="map-legend-item" style="--swatch:{point_color(0)}">До {fresh_min} мин</span>
+            <span class="map-legend-item" style="--swatch:{point_color(STALE_AFTER_SEC)}">{fresh_min}–{stale_min} мин</span>
+            <span class="map-legend-item" style="--swatch:{point_color(MAP_WINDOW_SEC)}">{stale_min}–{visible_min} мин</span>
+            {route_legend}
+        </div>
+    """)
+    alerts_panel()
 
-    st.caption(
-        f"🟢 свежие (<{FRESH_SEC} с) · 🟠 до {STALE_AFTER_SEC // 60} мин · 🔴 устаревшие · "
-        f"точки старше {MAP_WINDOW_SEC // 60} мин не показываются (машины в парке) · "
-        "синяя линия — трасса выбранного маршрута · карта обновляется каждые 10 с, метрики — каждые 5 с"
-    )
+with tab_analysis:
+    col_traffic, col_speed = st.columns([3, 2], gap="medium")
+    with col_traffic:
+        traffic_panel()
+    with col_speed:
+        speed_panel()
+    routes_panel()
 
-with tab_sys:
+with tab_system:
     system_metrics_panel()
     system_history_panel()
