@@ -3,7 +3,7 @@ import time
 import psycopg2
 from confluent_kafka import Consumer, TopicPartition
 
-from config import KAFKA_BOOTSTRAP, POSTGRES_DB, POSTGRES_HOST, POSTGRES_PASSWORD, POSTGRES_USER
+from config import KAFKA_BOOTSTRAP, POSTGRES_DB, POSTGRES_HOST, POSTGRES_PASSWORD, POSTGRES_USER, STALE_AFTER_SEC
 
 TOPIC = "vehicle-positions"
 GROUPS = ["latest", "processors", "ghosts"]
@@ -109,6 +109,32 @@ def save(rows: list[tuple[str, float]]):
         conn.close()
 
 
+def db_alert_stale() -> int:
+    """Красная точка -> алерт: данные старше STALE_AFTER_SEC, но не старее 30 мин;
+    один алерт на эпизод (дедуп по последним 30 минутам)."""
+    conn = connect()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO alerts (kind, route_id, vehicle_id, details)"
+                    " SELECT 'signal_lost', p.route_id, p.vehicle_id,"
+                    "  'Данные устарели: ' || ((EXTRACT(EPOCH FROM NOW()) - p.ts)::int / 60) || ' мин'"
+                    " FROM latest_positions p"
+                    " WHERE p.ts <= EXTRACT(EPOCH FROM NOW()) - %s"
+                    " AND p.ts > EXTRACT(EPOCH FROM NOW()) - 1800"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM alerts a"
+                    "  WHERE a.vehicle_id = p.vehicle_id AND a.kind = 'signal_lost'"
+                    "  AND a.created_at > NOW() - interval '30 minutes')"
+                    " LIMIT 100",
+                    (STALE_AFTER_SEC,),
+                )
+                return cur.rowcount
+    finally:
+        conn.close()
+
+
 def cleanup():
     conn = connect()
     try:
@@ -146,6 +172,10 @@ def sample(prev_total: int | None, prev_at: float) -> tuple[int, float, list[tup
     rows.append(("pulse_latest_positions", float(positions_per_min)))
     rows.append(("pulse_route_stats", windows_per_min))
     rows.append(("pulse_alerts", float(alerts_per_min)))
+
+    fresh_alerts = db_alert_stale()
+    if fresh_alerts:
+        print(f"алертов о потере связи: +{fresh_alerts}", flush=True)
 
     summary = " ".join(f"{name}={value:.1f}" for name, value in rows)
     print(f"{summary}", flush=True)
