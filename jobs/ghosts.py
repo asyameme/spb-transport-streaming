@@ -14,8 +14,7 @@ KAFKA = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9094")
 PG_URL = os.environ.get("PG_URL", "jdbc:postgresql://postgres:5432/postgres")
 PG_USER = os.environ.get("POSTGRES_USER", "postgres")
 PG_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "")
-GHOST_MS = int(os.environ.get("GHOST_MS", "300000"))
-STATIONARY_MS = 7 * 60 * 1000
+STATIONARY_MS = int(os.environ.get("STATIONARY_MS", str(7 * 60 * 1000)))
 STATIONARY_RADIUS_M = 30
 
 alert_type = Types.ROW_NAMED(
@@ -35,57 +34,59 @@ def format_duration(duration_ms):
     return f"{minutes} мин {seconds:02d} с"
 
 
-class VehicleAlertDetector(KeyedProcessFunction):
+class StationaryDetector(KeyedProcessFunction):
+    """Алерт «долгая стоянка»: свежие координаты продолжают приходить,
+    но машина дольше STATIONARY_MS остаётся в круге STATIONARY_RADIUS_M.
+    Потерю связи (красная точка) детектирует монитор по состоянию."""
 
     def open(self, runtime_context):
         self.state = runtime_context.get_state(
-            ValueStateDescriptor("vehicle_alerts", Types.PICKLED_BYTE_ARRAY())
+            ValueStateDescriptor("vehicle_stationary", Types.PICKLED_BYTE_ARRAY())
         )
 
     def process_element(self, value, ctx):
-        vehicle_id, route_id, ts, lat, lon = value
-        if ts is None or lat is None or lon is None:
+        vehicle_id, route_id, ts_s, lat_s, lon_s = value
+        try:
+            ts, lat, lon = int(ts_s), float(lat_s), float(lon_s)
+        except (TypeError, ValueError):
             return
-
         event_ms = ts * 1000
-        loss_at_ms = event_ms + GHOST_MS
-        timers = ctx.timer_service()
-        now = timers.current_processing_time()
-        if event_ms > now or loss_at_ms <= now:
-            return
 
         current = self.state.value()
-        if current is not None:
-            previous_ms = current["last_event_ms"]
-            if event_ms <= previous_ms:
-                return
-            timers.delete_processing_time_timer(previous_ms + GHOST_MS)
-
-        if (
-            current is None
-            or event_ms - current["last_event_ms"] >= GHOST_MS
-            or distance_m(current["anchor_lat"], current["anchor_lon"], lat, lon)
-            > STATIONARY_RADIUS_M
-        ):
-            current = {
+        if current is None:
+            self.state.update({
                 "anchor_lat": lat,
                 "anchor_lon": lon,
                 "stationary_since_ms": event_ms,
                 "stationary_alerted": False,
-            }
+                "last_event_ms": event_ms,
+                "route_id": route_id,
+            })
+            return
+
+        if event_ms <= current["last_event_ms"]:
+            return
+
+        moved = distance_m(current["anchor_lat"], current["anchor_lon"], lat, lon)
+        if moved > STATIONARY_RADIUS_M or event_ms - current["last_event_ms"] >= STATIONARY_MS:
+            self.state.update({
+                "anchor_lat": lat,
+                "anchor_lon": lon,
+                "stationary_since_ms": event_ms,
+                "stationary_alerted": False,
+                "last_event_ms": event_ms,
+                "route_id": route_id,
+            })
+            return
 
         current["last_event_ms"] = event_ms
         current["route_id"] = route_id
         stationary_duration = event_ms - current["stationary_since_ms"]
-        alert_stationary = (
-            stationary_duration > STATIONARY_MS and not current["stationary_alerted"]
-        )
-        if alert_stationary:
+        alert = stationary_duration > STATIONARY_MS and not current["stationary_alerted"]
+        if alert:
             current["stationary_alerted"] = True
-
         self.state.update(current)
-        timers.register_processing_time_timer(loss_at_ms)
-        if alert_stationary:
+        if alert:
             yield Row(
                 "stationary",
                 route_id,
@@ -93,23 +94,18 @@ class VehicleAlertDetector(KeyedProcessFunction):
                 f"На одном месте {format_duration(stationary_duration)}",
             )
 
-    def on_timer(self, timestamp, ctx):
-        current = self.state.value()
-        if current is None or timestamp != current["last_event_ms"] + GHOST_MS:
-            return
-
-        self.state.clear()
-        yield Row(
-            "signal_lost",
-            current["route_id"],
-            ctx.get_current_key(),
-            f"Нет новых координат {format_duration(GHOST_MS)}",
-        )
-
 
 def parse(raw):
+    # числовые поля идут строками: типизированный BIG_INT/DOUBLE-ряд
+    # портится при передаче в Python process-функцию (PyFlink 1.20)
     m = json.loads(raw)
-    return Row(m["vehicle_id"], m["route_id"], m.get("ts"), m.get("lat"), m.get("lon"))
+    return Row(
+        m["vehicle_id"],
+        m["route_id"],
+        str(m.get("ts") or ""),
+        str(m.get("lat") or ""),
+        str(m.get("lon") or ""),
+    )
 
 
 env = StreamExecutionEnvironment.get_execution_environment()
@@ -128,14 +124,14 @@ source = (
 
 row_type = Types.ROW_NAMED(
     ["vehicle_id", "route_id", "ts", "lat", "lon"],
-    [Types.STRING(), Types.STRING(), Types.BIG_INT(), Types.DOUBLE(), Types.DOUBLE()],
+    [Types.STRING(), Types.STRING(), Types.STRING(), Types.STRING(), Types.STRING()],
 )
 
 ds = (
     env.from_source(source, WatermarkStrategy.no_watermarks(), "positions")
     .map(parse, output_type=row_type)
     .key_by(lambda r: r[0], Types.STRING())
-    .process(VehicleAlertDetector(), output_type=alert_type)
+    .process(StationaryDetector(), output_type=alert_type)
 )
 
 st_env = StreamTableEnvironment.create(
