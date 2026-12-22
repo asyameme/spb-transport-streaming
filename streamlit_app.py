@@ -1,6 +1,7 @@
 import re
 import time
 
+import altair as alt
 import folium
 import pandas as pd
 import psycopg2
@@ -389,34 +390,57 @@ def fetch_system_history(minutes: int) -> pd.DataFrame:
     return df.pivot_table(index="ts", columns="name", values="value").ffill()
 
 
-@st.fragment(run_every="5s")
-def system_panel():
-    latest = fetch_system_latest()
-    df = fetch_system_history(60)
+def timeline_chart(df: pd.DataFrame, height: int = 220):
+    """Линейный график с зумом (колесо) и панорамой (перетаскивание)."""
+    source = df.reset_index().melt("ts", var_name="metric", value_name="value")
+    return (
+        alt.Chart(source)
+        .mark_line(clip=True)
+        .encode(
+            x=alt.X("ts:T", title=None),
+            y=alt.Y("value:Q", title=None),
+            color=alt.Color("metric:N", legend=alt.Legend(title=None)),
+            tooltip=["ts:T", "metric:N", alt.Tooltip("value:Q", format=".1f")],
+        )
+        .interactive()
+        .properties(height=height)
+    )
 
+
+@st.fragment(run_every="5s")
+def system_metrics_panel():
+    latest = fetch_system_latest()
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("поток, сообщ/с", f"{latest.get('topic_rate', 0):.0f}")
     c2.metric("лаг latest", f"{latest.get('lag_latest', 0):.0f}")
     c3.metric("лаг processors", f"{latest.get('lag_processors', 0):.0f}")
     c4.metric("сквозная задержка", f"{latest.get('e2e_latency', 0):.0f} с")
 
+
+@st.fragment
+def system_history_panel():
+    st.button("🔄 Обновить графики", key="refresh_charts")
+    st.caption("Колесо мыши — масштаб, перетаскивание — прокрутка по времени; авто-обновление выключено, чтобы зум не сбрасывался.")
+
+    df = fetch_system_history(60)
     if df.empty:
         st.caption("Метрики ещё собираются — сервис monitor пишет замеры каждые 5 секунд.")
-    else:
-        if "topic_rate" in df.columns:
-            st.caption("Поток в топик, сообщ/с")
-            st.line_chart(df[["topic_rate"]].rename(columns=METRIC_RU))
-        lag_cols = sorted(c for c in df.columns if c.startswith("lag_"))
-        if lag_cols:
-            st.caption("Lag consumer-групп, сообщений (меньше — лучше)")
-            st.line_chart(df[lag_cols].rename(columns=METRIC_RU))
-        if "e2e_latency" in df.columns:
-            st.caption("Сквозная задержка: событие → Postgres, с")
-            st.line_chart(df[["e2e_latency"]].rename(columns=METRIC_RU))
-        pulse_cols = sorted(c for c in df.columns if c.startswith("pulse_"))
-        if pulse_cols:
-            st.caption("Пульс таблиц, записей/мин (route_stats — окон/мин, среднее за 5 мин)")
-            st.line_chart(df[pulse_cols].rename(columns=METRIC_RU))
+        return
+
+    if "topic_rate" in df.columns:
+        st.caption("Поток в топик, сообщ/с")
+        st.altair_chart(timeline_chart(df[["topic_rate"]].rename(columns=METRIC_RU)), use_container_width=True)
+    lag_cols = sorted(c for c in df.columns if c.startswith("lag_"))
+    if lag_cols:
+        st.caption("Lag consumer-групп, сообщений (меньше — лучше)")
+        st.altair_chart(timeline_chart(df[lag_cols].rename(columns=METRIC_RU)), use_container_width=True)
+    if "e2e_latency" in df.columns:
+        st.caption("Сквозная задержка: событие → Postgres, с")
+        st.altair_chart(timeline_chart(df[["e2e_latency"]].rename(columns=METRIC_RU)), use_container_width=True)
+    pulse_cols = sorted(c for c in df.columns if c.startswith("pulse_"))
+    if pulse_cols:
+        st.caption("Пульс таблиц, записей/мин (route_stats — окон/мин, среднее за 5 мин)")
+        st.altair_chart(timeline_chart(df[pulse_cols].rename(columns=METRIC_RU)), use_container_width=True)
 
     with st.expander("🎬 Сценарий демо масштабируемости"):
         st.markdown(
@@ -553,4 +577,5 @@ with tab_map:
     )
 
 with tab_sys:
-    system_panel()
+    system_metrics_panel()
+    system_history_panel()
